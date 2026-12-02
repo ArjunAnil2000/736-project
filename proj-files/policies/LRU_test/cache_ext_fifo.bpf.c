@@ -88,27 +88,44 @@ void BPF_STRUCT_OPS(fifo_evict_folios, struct cache_ext_eviction_ctx *eviction_c
 	u64 fallback_list = prefer_fast ? slow_list : fast_list;
 	DEBUG_POLICY_INC(prefer_fast ? 0 : 1);
 
-	int ret = bpf_cache_ext_list_iterate(memcg, primary_list, bpf_lru_evict_cb, eviction_ctx);
+	/*
+	 * Same iterator and options as cache_ext's S3-FIFO main-queue scan:
+	 * every visited folio, victim or not, moves to the tail. The extended
+	 * iterator holds the list's write lock, so concurrent evictions on
+	 * different CPUs are serialised and each finds the previous call's
+	 * victims at the tail. (The plain bpf_cache_ext_list_iterate holds a
+	 * read lock and leaves victims at the head, so concurrent calls all
+	 * proposed the same folios and fell back to the kernel's scan.)
+	 */
+	struct cache_ext_iterate_opts opts = {
+		.continue_list = CACHE_EXT_ITERATE_SELF,
+		.continue_mode = CACHE_EXT_ITERATE_TAIL,
+		.evict_list = CACHE_EXT_ITERATE_SELF,
+		.evict_mode = CACHE_EXT_ITERATE_TAIL,
+	};
+
+	int ret = bpf_cache_ext_list_iterate_extended(memcg, primary_list, bpf_lru_evict_cb,
+						      &opts, eviction_ctx);
 
 	if (ret < 0) {
 		bpf_printk("cache_ext: evict: Failed to iterate primary list: %d\n", ret);
 	}
 
+	// The scan fills the 32-entry eviction array if the list allows;
+	// the result is deliberately not capped at the kernel's request (spare
+	// victims cover ones another CPU reclaims first). Only scan the other
+	// list if the request itself was not met.
 	if (eviction_ctx->nr_folios_to_evict >= eviction_ctx->request_nr_folios_to_evict) {
-		// Limit the number of selected eviction candidates to the kernel's requested count
-		eviction_ctx->nr_folios_to_evict = eviction_ctx->request_nr_folios_to_evict;
 		debug_after_evict(eviction_ctx);
 		return;
 	}
-	ret = bpf_cache_ext_list_iterate(memcg, fallback_list, bpf_lru_evict_cb, eviction_ctx);
+	ret = bpf_cache_ext_list_iterate_extended(memcg, fallback_list, bpf_lru_evict_cb,
+						  &opts, eviction_ctx);
 
 	if (ret < 0) {
 	    bpf_printk("cache_ext: evict: Failed to iterate fallback list: %d\n", ret);
 	}
 
-	if (eviction_ctx->nr_folios_to_evict > eviction_ctx->request_nr_folios_to_evict) {
-		eviction_ctx->nr_folios_to_evict = eviction_ctx->request_nr_folios_to_evict;
-	}
 	debug_after_evict(eviction_ctx);
 }
 

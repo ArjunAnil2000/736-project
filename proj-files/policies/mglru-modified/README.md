@@ -118,13 +118,12 @@ device-aware changes and four fixes to the port.
    rate was a constant. The count now starts at 0 and the tier is
    `ceil(log2(accesses))`, which matches the kernel's `order_base_2(refs + 1)`
    for `refs` re-accesses.
-5. **Fix: a per-call eviction budget** (`common/hetero_iter.bpf.h`). The
-   kernel's list iterator selects victims until its 32-entry array is full,
-   whatever the kernel asked for, and the kernel reclaims all of them; the
-   port therefore evicted about 4x more folios than requested. The scan now
-   stops once the request is met. Victims are moved to the tail of the list
-   being scanned, so each folio also records the eviction call that chose it,
-   and a scan that wraps around stops when it reaches one. When the first
+5. **Fix: no duplicate victims** (`common/hetero_iter.bpf.h`). As upstream,
+   a call fills the kernel's 32-entry eviction array when it can, even if the
+   kernel asked for fewer folios; the spare victims cover folios another CPU
+   reclaims first. Victims are moved to the tail of the list being scanned,
+   so each folio records the eviction call that chose it, and a scan that
+   wraps around stops when it reaches one instead of proposing it twice. When the first
    scan falls short and a second scan runs on a different generation, the
    per-generation page counts are updated against the generation actually
    scanned.

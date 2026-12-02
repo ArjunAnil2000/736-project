@@ -5,7 +5,7 @@
 # Shared headers for the device-aware policies
 
 Code shared by the four policies in this directory: tagging folios by the device
-that backs them, a per-call eviction budget, and the `debug_*` validation
+that backs them, per-call victim bookkeeping, and the `debug_*` validation
 counters. Everything here is a header. The Makefile adds `-Icommon` and rebuilds
 every policy when any of these files changes.
 
@@ -14,7 +14,7 @@ every policy when any of these files changes.
 | `hetero_dev_ids.h` | BPF + loader | all | Device indices `DEV_FAST = 0`, `DEV_SLOW = 1`, `MAX_NR_DEVS` |
 | `hetero_dev.bpf.h` | BPF | all | `dev_idx_map` and `folio_dev_idx()` |
 | `hetero_dev.h` | loader | all | Resolves `--fast_dir` and `--slow_dir` and fills `dev_idx_map` |
-| `hetero_iter.bpf.h` | BPF | MGLRU-dev, S4-FIFO | Eviction budget for `bpf_cache_ext_list_iterate_extended()` scans |
+| `hetero_iter.bpf.h` | BPF | MGLRU-dev, S4-FIFO | Victim bookkeeping for `bpf_cache_ext_list_iterate_extended()` scans |
 | `hetero_debug.bpf.h` | BPF | all | `debug_map` validation counters |
 
 FMR picks victims by sampling (`bpf_cache_ext_list_sample`), not with an
@@ -50,16 +50,21 @@ The upstream cache_ext loaders take `--watch_dir` and the workload scripts
 always pass it. These policies track folios by device, not by directory, so
 each loader accepts the option, hides it from `--help`, and ignores it.
 
-## Eviction budget (`hetero_iter.bpf.h`)
+## Victim bookkeeping (`hetero_iter.bpf.h`)
 
-The cache_ext iterators keep selecting victims until the 32-entry eviction
-array is full or the list ends, whatever the kernel asked for, and the kernel
-reclaims every folio it is given. Without a budget, a policy evicts up to 32
-folios even when the kernel asked for a handful. Before this header was added,
-S4-FIFO over-evicted about 8× and MGLRU-dev about 4.3×. Also,
-`iterate_extended()` moves each victim to the tail of the list it is scanning,
-so a scan that wraps around reaches the same victims again and would propose
-them twice.
+The policies deliberately fill the kernel's 32-entry eviction array
+(`folios_to_evict[32]`) when their lists allow, even when the kernel asked for
+fewer folios, and the kernel reclaims every folio it is given. The spare
+victims cover folios the kernel fails to isolate, for example because a
+concurrent `evict_folios` call on another CPU reclaimed them first. Without
+them, such losses can push a reclaim pass to 80% or less of its target, and
+the kernel then runs its device-oblivious fallback scan. The cost is some
+over-eviction, as in the upstream ports.
+
+`iterate_extended()` moves each victim to the tail of the list it is
+scanning, so a scan that wraps around reaches the same victims again and would
+propose them twice. This header prevents that and stops a scan once the array
+is full.
 
 `struct iter_call { id, remaining }` lives in a per-CPU array. The scan
 callback runs synchronously on the CPU of the `evict_folios` call that started
@@ -68,13 +73,13 @@ the scan, so per-CPU state is safe. The API:
 | Call | Where | Effect |
 |---|---|---|
 | `iter_call_begin()` | once per `evict_folios` | Assigns a new, globally unique call id |
-| `iter_call_budget(ctx)` | before each scan | `remaining = request_nr_folios_to_evict − nr_folios_to_evict` |
+| `iter_call_budget(ctx)` | before each scan | `remaining = 32 − nr_folios_to_evict` (free slots in the array) |
 | `iter_call_get()` | in the callback | Returns the current call state |
 | `iter_call_take(c, &meta->victim_call)` | when returning `CACHE_EXT_EVICT_NODE` | Stamps the folio with the call id and decrements `remaining` |
 
 In the callback, return `CACHE_EXT_STOP_ITER` when `remaining == 0`. Skip a
 folio whose `victim_call` equals `c->id`, because it is already a victim of
-this call. Each policy that uses the budget needs a `__u64 victim_call` field
+this call. Each policy that uses this header needs a `__u64 victim_call` field
 in its per-folio metadata.
 
 ## Debug counters (`hetero_debug.bpf.h`)
@@ -137,6 +142,7 @@ The test harness uses a debug build and relies on these checks:
   If it is lower, folios are not reaching the policy's lists. On the
   two-socket test host this happened when fio ran on NUMA node 1; see the
   NUMA note in the policy READMEs.
-- `debug_returned ≤ debug_requested`, which the budget guarantees, and
-  normally `debug_returned` is at least 90% of `debug_requested`.
+- `debug_returned` is normally at or above `debug_requested`: the policies
+  return up to 32 victims per call, whatever the request. A ratio well below
+  1 (or many `debug_short_calls`) means the lists can't supply victims.
 - `debug_dup_victims == 0`.

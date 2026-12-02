@@ -106,15 +106,12 @@ list head, and the head sweeps the list like a clock hand.
    replacement [8, 10], in which each object is credited with its miss cost
    and credits age uniformly, so costlier objects survive longer idle
    periods.
-4. **Short-list fallback.** The sampler needs at least `request × n` folios on
-   the list. Below that (e.g. right after the policy is attached) the policy
-   evicts evictable folios from the head of the list instead.
-5. **Device identification.** A folio's device is read from its file's
+4. **Device identification.** A folio's device is read from its file's
    superblock (`folio->mapping->host->i_sb->s_dev`) and looked up in
    `dev_idx_map`, which the loader fills with the device numbers of the fast
    and slow mount points (default `/mnt/fast`, `/mnt/slow`). Folios on other
    devices are not tracked and are left to the kernel's default reclaim.
-6. **Per-device statistics.** For each device the loader prints, on exit,
+5. **Per-device statistics.** For each device the loader prints, on exit,
    the number of folios added, re-accesses (the miss read itself is not
    counted), removals, and *removals within the break-even interval*: folios
    that had been idle for less than their device's BEI when they left the

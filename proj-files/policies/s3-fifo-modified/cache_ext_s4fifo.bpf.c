@@ -146,7 +146,7 @@ static int bpf_s4fifo_score_small_fn(int idx, struct cache_ext_list_node *a)
 		return CACHE_EXT_CONTINUE_ITER;
 	}
 
-	// Stop once the kernel's request is met, or when the scan wraps around
+	// Stop once the eviction array is full, or when the scan wraps around
 	// to a folio this call already chose (victims move to this list's tail).
 	struct iter_call *call = iter_call_get();
 	if (!call || call->remaining == 0 || data->victim_call == call->id)
@@ -291,7 +291,7 @@ static void evict_small_queues(struct cache_ext_eviction_ctx *eviction_ctx,
 #define MAIN_ITER_FN(pass) 								\
 static int bpf_s4fifo_score_main_iter_fn_##pass(int idx, struct cache_ext_list_node *a) 	\
 { 											\
-	/* Stop once the kernel's request is met. */ 					\
+	/* Stop once the eviction array is full. */ 					\
 	struct iter_call *call = iter_call_get(); 					\
 	if (!call || call->remaining == 0) 						\
 		return CACHE_EXT_STOP_ITER; 						\

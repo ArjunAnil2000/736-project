@@ -108,12 +108,12 @@ first three are the device-aware design, the last two fix upstream bugs, so
    `small[FAST]` whenever it is non-empty, the `k → ∞` limit. This *strict
    fast-first* variant is kept as an ablation; the loader maps any
    `k < 0.0005` to it.
-4. **Fix: a per-call eviction budget** (`common/hetero_iter.bpf.h`). The
-   kernel's list iterator selects victims until its 32-entry array is full,
-   whatever the kernel asked for, and the kernel reclaims all of them, so the
-   upstream port evicted about 8× more folios than requested. Scans now stop
-   once the request is met, and a scan that wraps around the list stops at
-   (or, in M's repeated passes, skips) folios this call already chose.
+4. **Fix: no duplicate victims** (`common/hetero_iter.bpf.h`). As upstream,
+   a call fills the kernel's 32-entry eviction array when it can, even if the
+   kernel asked for fewer folios; the spare victims cover folios another CPU
+   reclaims first. Scans stop once the array is full, and a scan that wraps
+   around the list stops at (or, in M's repeated passes, skips) folios this
+   call already chose, instead of proposing them twice.
 5. **Fix: queue-size accounting.** Folios that the small-queue scan moves to
    M because they are dirty or under writeback are now marked as being in M,
    and the clamps that keep the size counters non-negative test the updated

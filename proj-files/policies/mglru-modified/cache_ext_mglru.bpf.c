@@ -783,7 +783,7 @@ static int mglru_iter_fn(int idx, struct cache_ext_list_node *a)
 	eviction_meta->iter_reached = idx;
 	eviction_meta->nr_visited++;
 
-	// Stop once the kernel's request is met.
+	// Stop once the eviction array is full.
 	struct iter_call *call = iter_call_get();
 	if (!call || call->remaining == 0)
 		return CACHE_EXT_STOP_ITER;

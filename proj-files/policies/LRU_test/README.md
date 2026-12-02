@@ -80,10 +80,25 @@ Five changes relative to `cache_ext_fifo` (`base_policy_fifo.bpf.c`):
 
    If the first list cannot supply as many evictable folios as the kernel
    requested, the remainder comes from the other list.
-5. **Fix: victims capped at the request.** The kernel's list iterator selects
-   victims until its 32-entry array is full, whatever the kernel asked for,
-   and the kernel reclaims all of them. Upstream returns them all; here the
-   number of victims returned is capped at the kernel's request.
+5. **Extended iterator, as in `cache_ext`'s own policies.** Upstream scans
+   with `bpf_cache_ext_list_iterate`, which holds only a read lock and leaves
+   the chosen folios at the head of the list. With several fio threads in
+   direct reclaim at once, every call then proposed the same head folios; the
+   kernel's isolation lets only one call win each folio, so the others
+   reclaimed almost nothing, fell below the kernel's 80% threshold, and
+   triggered its device-oblivious fallback scan. The policy now calls
+   `bpf_cache_ext_list_iterate_extended` with the same options as
+   `cache_ext`'s S3-FIFO main-queue scan (`continue_mode` and `evict_mode` both
+   `CACHE_EXT_ITERATE_TAIL`): the write lock serialises concurrent scans, and
+   every folio visited moves to the tail, so the next call starts on
+   different folios. Folios that cannot be evicted yet (e.g. still being
+   read in) are therefore also treated as recently used. As upstream, a scan
+   that wraps around a list with fewer than 32 evictable folios can propose a
+   folio twice; the kernel isolates it once and skips the duplicate.
+
+As upstream, each call returns every victim the scan selects, up to the
+32-entry eviction array, even when the kernel asked for fewer. The spare
+victims cover folios a concurrent eviction on another CPU reclaims first.
 
 The `debug_*` validation counters (see `common/hetero_debug.bpf.h`) are
 compiled in only with `make debug`; they never change the policy's decisions.
