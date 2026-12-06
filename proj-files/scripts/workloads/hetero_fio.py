@@ -40,6 +40,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -194,7 +195,7 @@ class Cgroup:
     def wrap(self, cmd):
         """Command that moves itself into this cgroup, then execs `cmd`."""
         procs = os.path.join(self.path, "cgroup.procs")
-        return ["sh", "-c", f'echo $$ > {procs} && exec "$@"', "sh", *cmd]
+        return ["sh", "-c", f'echo $$ > {procs} && exec "$@"', "sh", *NUMA, *cmd]
 
     def memory_current(self):
         return int(read(os.path.join(self.path, "memory.current")))
@@ -233,7 +234,7 @@ class NoCgroup(Cgroup):
         pass
 
     def wrap(self, cmd):
-        return cmd
+        return [*NUMA, *cmd]
 
     def memory_stat(self):
         return {}
@@ -246,18 +247,71 @@ class NoCgroup(Cgroup):
 
 
 # ---------------------------------------------------------------- policy
+# numactl prefix for every workload command (set by --numa-node). cache_ext keeps
+# the set of evictable folios per NUMA node and validates a policy's victims
+# against the node being reclaimed, while our policies keep one list per cgroup:
+# folios on the other node are rejected ("Folio not in valid_folios_set"), the
+# policy falls below 80% and the kernel's own reclaim takes over. Pinning the
+# workload's CPUs and memory to one node keeps every folio on that node.
+NUMA = []
+
+
+def bpf_runs():
+    """run_cnt of every loaded struct_ops BPF program, by id (needs bpftool and
+    kernel.bpf_stats_enabled=1). None if bpftool is missing."""
+    if not shutil.which("bpftool"):
+        return None
+    try:
+        out = subprocess.run(["bpftool", "-j", "prog", "show"], capture_output=True,
+                             text=True, timeout=30).stdout
+        progs = json.loads(out)
+    except Exception:
+        return None
+    return {p["id"]: (p.get("name", "?"), p.get("run_cnt", 0))
+            for p in progs if p.get("type") == "struct_ops"}
+
+
+def bpf_delta(before, after):
+    if before is None or after is None:
+        return None
+    agg = {}
+    for pid, (name, cnt) in after.items():
+        d = cnt - before.get(pid, (name, 0))[1]
+        if d:
+            agg[name] = agg.get(name, 0) + d
+    return agg
+
+
+def loader_options(loader):
+    """Long options a cache_ext loader accepts, read from its argp --help."""
+    if not loader:
+        return set()
+    out = subprocess.run([loader, "--help"], stdin=subprocess.DEVNULL,
+                         capture_output=True, text=True, timeout=30)
+    return set(re.findall(r"--([a-z_]+)", out.stdout + out.stderr))
+
+
 class Policy:
-    def __init__(self, loader, watch_dir, cgroup):
+    def __init__(self, loader, watch_dir, cgroup, fast_dir="", slow_dir="", extra=""):
         self.loader, self.watch_dir, self.cgroup = loader, watch_dir, cgroup
+        self.fast_dir, self.slow_dir = fast_dir, slow_dir
+        self.extra = shlex.split(extra)
+        self.opts = loader_options(loader)
         self.proc = None
 
     def start(self, mem_bytes):
         if not self.loader:
             return
-        cmd = [self.loader, "--watch_dir", self.watch_dir,
-               "--cgroup_path", self.cgroup.path]
-        if os.path.basename(self.loader) == "cache_ext_s3fifo.out":
+        # cache_ext's own loaders take --watch_dir; our device-aware policies
+        # take --fast_dir/--slow_dir. Pass whichever the loader accepts.
+        cmd = [self.loader, "--cgroup_path", self.cgroup.path]
+        if "watch_dir" in self.opts:
+            cmd += ["--watch_dir", self.watch_dir]
+        if "fast_dir" in self.opts:
+            cmd += ["--fast_dir", self.fast_dir, "--slow_dir", self.slow_dir]
+        if "cgroup_size" in self.opts:
             cmd += ["--cgroup_size", str(mem_bytes)]
+        cmd += self.extra
         log(f"starting policy: {' '.join(cmd)}")
         # stdin is a pipe: cache_ext loaders exit on any keypress (getchar), so
         # they must not share the terminal. Closing the pipe or SIGINT stops them.
@@ -315,6 +369,17 @@ def fio_cmd(args, files, runtime, name):
     ]
 
 
+def fio_trace_cmd(logs, name):
+    """Replay fio iologs (from baleen_to_fio.py) as fast as possible, one job
+    per log, through the page cache."""
+    cmd = ["fio", "--direct=0", "--invalidate=0", "--ioengine=psync",
+           "--fadvise_hint=random",                # no readahead beyond each request
+           "--group_reporting", "--output-format=json"]
+    for j, log_path in enumerate(logs):
+        cmd += [f"--name={name}{j}", f"--read_iolog={log_path}"]
+    return cmd
+
+
 def summarize_fio(js):
     j = js["jobs"][0]["read"]
     pct = j.get("clat_ns", {}).get("percentile", {})
@@ -331,6 +396,7 @@ def summarize_fio(js):
         "lat_p50_us": p("50.000000"),
         "lat_p99_us": p("99.000000"),
         "lat_p999_us": p("99.900000"),
+        "runtime_ms": j.get("runtime"),
     }
 
 
@@ -364,7 +430,13 @@ def run_point(args, cg, policy, mem_bytes, it, files, devs):
                                    check=True)
             log(f"prefill {2 * mib} MiB in {time.time() - t0:.0f}s")
 
-        if args.warmup > 0:
+        if args.trace:
+            log(f"warmup: replaying {len(args.meta['logs']['warm'])} warm logs")
+            t0 = time.time()
+            subprocess.run(cg.wrap(fio_trace_cmd(args.meta["logs"]["warm"], "warm")),
+                           check=True, capture_output=True)
+            log(f"warmup took {time.time() - t0:.0f}s")
+        elif args.warmup > 0:
             log(f"warmup {args.warmup}s")
             subprocess.run(cg.wrap(fio_cmd(args, files, args.warmup, "warmup")),
                            check=True, capture_output=True)
@@ -372,39 +444,54 @@ def run_point(args, cg, policy, mem_bytes, it, files, devs):
         if policy.proc and policy.proc.poll() is not None:
             raise RuntimeError("policy loader died during warmup: " + policy.proc.stderr.read())
         cur0 = cg.memory_current()
+        b0 = bpf_runs()
         d0, m0 = diskstats(), cg.memory_stat()
         io0, mp0 = cg.pressure("io"), cg.pressure("memory")
-        log(f"measure {args.runtime}s")
-        out = subprocess.run(cg.wrap(fio_cmd(args, files, args.runtime, "measure")),
-                             check=True, capture_output=True, text=True).stdout
+        if args.trace:
+            log("measure: replaying the measured part of the trace")
+            mcmd = fio_trace_cmd(args.meta["logs"]["measure"], "measure")
+        else:
+            log(f"measure {args.runtime}s")
+            mcmd = fio_cmd(args, files, args.runtime, "measure")
+        out = subprocess.run(cg.wrap(mcmd), check=True, capture_output=True, text=True).stdout
         d1, m1 = diskstats(), cg.memory_stat()
+        b1 = bpf_runs()
         cur1 = cg.memory_current()
         io1, mp1 = cg.pressure("io"), cg.pressure("memory")
         resident = {role: fincore(f) for role, f in zip(("fast", "slow"), files)}
         if policy.proc and policy.proc.poll() is not None:
             raise RuntimeError("policy loader died during measurement: " + policy.proc.stderr.read())
     finally:
-        policy.stop()
+        lout = policy.stop() or ("", "")
         cg.destroy()
+    loader_tail = "\n".join((lout[0] + lout[1]).strip().splitlines()[-15:])
 
     rec = {
         "timestamp": datetime.now().isoformat(timespec="seconds"),
         "label": args.label,
         "kernel": os.uname().release,
         "mglru": args.mglru_state,
-        "policy_loader": os.path.basename(args.policy_loader) if args.policy_loader else None,
+        "policy_loader": args.policy_loader or None,
+        "policy_args": args.policy_args or None,
         "cgroup_bytes": mem_bytes,
         "file_bytes": args.file_size,
         "cgroup_name": args.cgroup_name,
         "cgroup_used_bytes": {"start": cur0, "end": cur1},
         "iteration": it,
-        "workload": {"rw": args.rw, "bs": args.bs, "dist": args.dist,
-                     "numjobs": args.numjobs, "runtime": args.runtime,
-                     "warmup": args.warmup},
+        "workload": ({"trace": args.meta["trace"], "trace_dir": os.path.abspath(args.trace),
+                      "window_hours": args.meta["window_hours"], "assign": args.meta["assign"],
+                      "jobs": args.meta["jobs"]} if args.trace else
+                     {"rw": args.rw, "bs": args.bs, "dist": args.dist,
+                      "numjobs": args.numjobs, "runtime": args.runtime,
+                      "warmup": args.warmup}),
+        "file_bytes_by_role": args.file_bytes_by_role,
         "fio": summarize_fio(json.loads(out[out.index("{"):])),
         "devices": {},
         "psi_us": {"io": {k: io1[k] - io0[k] for k in io1},
                    "memory": {k: mp1[k] - mp0[k] for k in mp1}},
+        "numa_node": args.numa_node,
+        "bpf_hook_runs": bpf_delta(b0, b1) if args.policy_loader else None,
+        "loader_output": loader_tail or None,
         "memory_stat_delta": {k: m1[k] - m0.get(k, 0) for k in
                               ("workingset_refault_file", "workingset_activate_file",
                                "pgmajfault", "pgscan", "pgsteal") if k in m1},
@@ -429,7 +516,8 @@ def print_row(r):
         v = dv[role].get(k)
         return fmt.format(v) if v is not None else "-"
 
-    res = lambda role: (f"{dv[role]['resident_bytes'] / r['file_bytes']:.0%}"
+    fb = r.get("file_bytes_by_role") or {"fast": r["file_bytes"], "slow": r["file_bytes"]}
+    res = lambda role: (f"{dv[role]['resident_bytes'] / fb[role]:.0%}"
                         if dv[role].get("resident_bytes") is not None else "-")
     print(f"  {r['label']:<10} cg={fmt_size(r['cgroup_bytes']):<5} "
           f"iops={f['iops']:>9.0f}  p99={f['lat_p99_us'] or 0:>9.0f}us  "
@@ -442,6 +530,22 @@ def print_row(r):
         if v is not None:
             print(f"      {role}: {dv[role].get('reads', 0)} disk reads, "
                   f"avg {v:.2f} ms each", flush=True)
+    if r.get("policy_loader"):
+        h = r.get("bpf_hook_runs")
+        if h is None:
+            print("      hook runs: unknown (no bpftool)", flush=True)
+        else:
+            print("      hook runs: " + (", ".join(f"{k}={v}" for k, v in sorted(h.items()))
+                                         or "NONE - the policy did not run!"), flush=True)
+            ev = sum(v for k, v in h.items() if k.endswith("folio_evicted"))
+            steal = (r.get("memory_stat_delta") or {}).get("pgsteal")
+            if ev and steal is not None:
+                # pgsteal only counts the kernel's own reclaim (shrink_inactive_list),
+                # not folios the policy chose, so this is cache_ext's fallback share
+                print(f"      kernel fallback did {min(100, 100 * steal / ev):.0f}% of evictions", flush=True)
+        if r.get("loader_output"):
+            print("      loader said:\n" + "\n".join("        " + l for l in
+                                                     r["loader_output"].splitlines()), flush=True)
 
 
 def main():
@@ -465,13 +569,20 @@ def main():
                     help="fio random_distribution. zipf:THETA:0 pins the hot set so all threads share it (default zipf:0.9:0; YCSB uses 0.99)")
     ap.add_argument("--label", default="default", help="name for this policy/config")
     ap.add_argument("--policy-loader", default="", help="cache_ext loader (*.out)")
-    ap.add_argument("--watch-dir", default="", help="dir containing both files")
+    ap.add_argument("--watch-dir", default="", help="dir containing both files (cache_ext's own loaders)")
+    ap.add_argument("--policy-args", default="",
+                    help="extra loader options, e.g. \"--k 40\" or \"--fast_bei_ms 1000 --slow_bei_ms 40000\"")
     ap.add_argument("--mglru", choices=["on", "off", "keep"], default="keep")
     ap.add_argument("--cgroup-name", default="",
                     help="default: cache_ext_hetero with --policy-loader, else baseline_hetero. "
                          "The cache_ext kernel only runs policy hooks in cgroups whose name "
                          "starts with 'cache_ext' (mm/memcontrol.c, mem_cgroup_css_online)")
     ap.add_argument("--results", default="results/hetero_fio.jsonl")
+    ap.add_argument("--numa-node", type=int, default=None,
+                    help="run the workload's CPUs and memory on this NUMA node only (numactl)")
+    ap.add_argument("--trace", default="",
+                    help="replay a trace converted by baleen_to_fio.py (its output dir) "
+                         "instead of the synthetic workload; --warmup/--runtime/--dist are ignored")
     ap.add_argument("--no-cgroup", action="store_true",
                     help="debug only: run without a cgroup (no memory limit)")
     args = ap.parse_args()
@@ -480,18 +591,36 @@ def main():
         sys.exit("run as root (sudo): needs /sys/fs/cgroup and drop_caches")
     if not shutil.which("fio"):
         sys.exit("fio not found (sudo apt-get install -y fio)")
-    if args.policy_loader and not args.watch_dir:
-        sys.exit("--policy-loader needs --watch-dir (a dir containing both files)")
+    if args.policy_loader and not os.access(args.policy_loader, os.X_OK):
+        sys.exit(f"policy loader {args.policy_loader} not found or not executable")
+    if args.policy_loader and "watch_dir" in loader_options(args.policy_loader) and not args.watch_dir:
+        sys.exit("this loader needs --watch-dir (a dir containing both files, e.g. /mnt)")
     if not args.cgroup_name:
         args.cgroup_name = "cache_ext_hetero" if args.policy_loader else "baseline_hetero"
     if args.policy_loader and not args.cgroup_name.startswith("cache_ext"):
         sys.exit("with --policy-loader the cgroup name must start with 'cache_ext', "
                  "or the kernel never calls the policy")
 
-    files = [os.path.join(args.fast_dir, "hetero_fast.dat"),
-             os.path.join(args.slow_dir, "hetero_slow.dat")]
-    for f in files:
-        ensure_file(f, args.file_size)
+    if args.trace:
+        with open(os.path.join(args.trace, "meta.json")) as fh:
+            args.meta = json.load(fh)
+        files = [args.meta["files"]["fast"]["path"], args.meta["files"]["slow"]["path"]]
+        for f, d in zip(files, (args.fast_dir, args.slow_dir)):
+            if os.path.dirname(os.path.abspath(f)) != os.path.abspath(d):
+                sys.exit(f"trace file {f} is not in {d}; rerun baleen_to_fio.py with "
+                         "--fast-dir/--slow-dir matching this node")
+        args.file_bytes_by_role = {r: args.meta["files"][r]["size"] for r in ("fast", "slow")}
+        args.file_size = sum(args.file_bytes_by_role.values()) // 2
+        args.prefill = False  # the warm part of the trace fills the cache
+        for f, r in zip(files, ("fast", "slow")):
+            ensure_file(f, args.file_bytes_by_role[r])
+    else:
+        args.meta = None
+        args.file_bytes_by_role = None
+        files = [os.path.join(args.fast_dir, "hetero_fast.dat"),
+                 os.path.join(args.slow_dir, "hetero_slow.dat")]
+        for f in files:
+            ensure_file(f, args.file_size)
     if args.watch_dir:
         wd = os.path.realpath(args.watch_dir)
         for f in files:
@@ -503,11 +632,21 @@ def main():
     if devs["fast"] == devs["slow"]:
         log("WARNING: both dirs are on the same block device; per-device numbers will be identical")
 
+    if args.numa_node is not None:
+        if not shutil.which("numactl"):
+            sys.exit("--numa-node needs numactl: sudo apt install -y numactl")
+        NUMA[:] = ["numactl", f"--cpunodebind={args.numa_node}", f"--membind={args.numa_node}"]
+        log(f"workload pinned to NUMA node {args.numa_node}")
+    if args.policy_loader:
+        write("/proc/sys/kernel/bpf_stats_enabled", "1")
+        if not shutil.which("bpftool"):
+            log("note: bpftool not found, so hook run counts will not be recorded")
     args.mglru_state = set_mglru(args.mglru)
     log(f"MGLRU: {args.mglru_state}   kernel: {os.uname().release}")
 
     cg = NoCgroup() if args.no_cgroup else Cgroup(args.cgroup_name)
-    policy = Policy(args.policy_loader, args.watch_dir, cg)
+    policy = Policy(args.policy_loader, args.watch_dir, cg,
+                    args.fast_dir, args.slow_dir, args.policy_args)
     os.makedirs(os.path.dirname(os.path.abspath(args.results)), exist_ok=True)
 
     sizes = [parse_size(s) for s in args.cgroup_sizes.split(",")]
