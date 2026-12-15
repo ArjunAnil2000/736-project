@@ -86,6 +86,8 @@
   \providecommand\BibTeX{{%
     Bib\TeX}}}
 
+\raggedbottom
+
 %% Rights management information.  This information is sent to you
 %% when you complete the rights form.  These commands have SAMPLE
 %% values in them; it is your responsibility as an author to replace
@@ -187,9 +189,10 @@
 %% The abstract is a short summary of the work to be presented in the
 %% article.
 \begin{abstract}
-The Linux page cache evicts pages by recency and frequency alone, so on hosts with fast and slow storage it minimises the number of misses rather than the time spent waiting on them. Using \cacheExt{}, which expresses eviction policies as eBPF programs, we design four device-aware policies: a two-list LRU with a fixed eviction bias, and device-aware extensions of \cacheExt{}'s MGLRU, S3-FIFO and sampled-eviction policies. On a testbed emulating a slower device, the default policy and MGLRU split the cache evenly between devices, so the slow device takes about 61\% of disk read time. A fixed bias corrects the split but evicts the fast device's frequently used pages, reducing throughput by up to 28\%. A storage-aware policy must therefore weigh the cost of a miss against how likely a page is to be reused. Our results demonstrate that a two-list LRU with a fixed eviction bias that favours HDD-resident pages improves performance by 8\% to 11\% on Meta's Baleen trace, and 45\% on the synthetic fio microbenchmark. We demonstrate that device bias almost always increases throughput across tests as page cache grows.
+The Linux page cache evicts pages by recency and frequency alone, so on hosts with fast and slow storage it minimises the number of misses rather than the time spent waiting on them. Using \cacheExt{}, which expresses eviction policies as eBPF programs, we design four device-aware policies: a two-list LRU with a fixed eviction bias, and device-aware extensions of \cacheExt{}'s MGLRU, S3-FIFO and sampled-eviction policies.
+% On a testbed emulating a slower device, the default policy and MGLRU split the cache evenly between devices, so the slow device takes about 61\% of disk read time.
+A fixed bias corrects the split but evicts the fast device's frequently used pages, reducing throughput by up to 28\%. A storage-aware policy must therefore weigh the cost of a miss against how likely a page is to be reused. Our results demonstrate that a two-list LRU with a fixed eviction bias that favours HDD-resident pages improves performance by 8\% to 11\% on Meta's Baleen trace, and 45\% on the synthetic fio microbenchmark. We demonstrate that device bias almost always increases throughput across tests as page cache grows.
 
-\st{Update with results for the remaining policies and the SSD+HDD node.}
 \end{abstract}
 
 %%
@@ -236,7 +239,7 @@ The landscape of modern storage usage includes a mixture of SSDs and HDDs, which
 
 % Background summary.
 
-\st{As AI applications drive memory demand and outpace growth in supply, many live storage solutions from DRAM down to HDDs have increased in price from 2026 onwards \mbox{\cite{memory_prices}}. This has caused adopting a prudent outlook for RAM usage both in terms of \textit{percentage used} and \textit{pages resident}.}
+% \st{As AI applications drive memory demand and outpace growth in supply, many live storage solutions from DRAM down to HDDs have increased in price from 2026 onwards \mbox{\cite{memory_prices}}. This has caused adopting a prudent outlook for RAM usage both in terms of \textit{percentage used} and \textit{pages resident}.}
 
 Cost optimisation also motivates data centres to deploy SSDs and HDDs \cite{tcostorage, ssdhddmarket}, and ongoing research into best optimising their combined usage \cite{tcostorage, heterogeneousssd}. Recent research has sought to use heterogeneous storage for cost optimisation via dataset placement \cite{tcostorage}, and using mixtures of non-volatile technologies to optimise for specific workloads and metrics \cite{heterogeneousssd}.
 
@@ -250,13 +253,15 @@ The introduction of \cacheExt by Zussman et al. has enabled a non-intrusive appr
 
 Thus, we propose the hypothesis: \textit{To what extent can heterogeneous SSD and HDD storage-aware page cache eviction policies improve performance, and what are the policies that correspond to benefits or impedance to specific workloads?}
 
-Additionally, we predict that: \textit{A page cache policy that treats files from two different \textit{types} of disks will not be able to optimise for performance gaps. It is "cheaper", latency-wise, to fault in a page from a faster disk compared to a slower one.}
+Additionally, we predict that: \textit{A page cache policy that treats files from two different \textit{types} of disks as the same will not be able to optimise for performance gaps. It is "cheaper", latency-wise, to fault in a page from a faster disk compared to a slower one.}
 
 % This problem has become widespread to the point where discussions of an "IO wall" for HDDs (the cheapest of the live secondary storage solutions) has now motivated research into optimising HDD storage \cite{declarativeio}.
 
 % Simultaneously, SSD solutions have trended to lower performance solutions. By increasing the amount of state a given NAND cell stores, progressing from single-level cell (SLC, holding \(2^1 = 2\) states) NAND up to proposed penta-level cell (PLC, holding \(2^5 = 32\) states) NAND, newer NAND solutions enable higher density storage, but sacrifice performance (a key characteristic of SSDs over HDDs) and critically write endurance \cite{qlc}.
 
 \section{Background and Motivation}
+
+We describe the current linux kernel and the policies available along with the custom linux kernel, \cacheExt, that would be used for our experiments here.
 
 \subsection{Heterogeneous Storage}
 
@@ -266,32 +271,31 @@ HDDs in general have a lower cost per unit of storage capacity due to their lowe
 
 Additionally, these properties are not fixed for a device class. Wu et al.\cite{orthus} show that on modern devices the storage \textit{hierarchy} is not strict: device performance can overlap and under load a saturated faster device can serve requests more slowly than the device beneath it. The cost of reading a page is therefore a function of both the device and it's current load, not of the device type alone.
 
-From a page caching perspective however, this heterogeneity means that the cost of both page admission and eviction is dependent on the backing storage device \cite{forney, arch}.
-
 \subsection{Linux Page Caching}
 
 The following serves as a summary to \S~2.1 of \cite{cache_ext}, as understanding the Linux kernel's caching mechanism is key to understanding the changes applied.
 
-First to clarify, the term page (a unit of physical memory) and folio ("a set of contiguous physical pages" \cite{cache_ext}) are used interchangeably, even though the latter are used for paging data between RAM and secondary storage \cite{cache_ext}.
+First to clarify, the term page (a unit of physical memory) and folio ("a set of contiguous physical pages" \cite{cache_ext}) are used interchangeably, although the latter are used for paging data between RAM and secondary storage \cite{cache_ext}.
 
-By default, Linux uses two FIFOs (named active and inactive) to approximate LRU eviction. Inactive pages move from tail to head, upon admission from storage to eviction back to storage. Repeated accesses can cause promotion from the inactive list to the tail of the active list. Pages at the head of the active list can be demoted to the tail of the inactive list to replenish eviction candidates.
+% Cutting this since it's mentioned in 2.3
+% By default, Linux uses two FIFOs (named active and inactive) to approximate LRU eviction. Inactive pages move from tail to head, upon admission from storage to eviction back to storage. Repeated accesses can cause promotion from the inactive list to the tail of the active list. Pages at the head of the active list can be demoted to the tail of the inactive list to replenish eviction candidates.
 
 Critically, Linux's page caching policies are baked into the code of the kernel, meaning that any policy changes require changes kernel code changes. These policies are indifferent to the backing device, and are also designed to be generic, which have been proven to worsen specific applications \cite{cache_ext}.
 
-\subsection{Motivation}
+% \subsection{Motivation}
 
-\st{Software solutions have largely assumed that all storage behaves alike. The Linux page cache, the main layer that hides storage latency from applications. evicts pages by recency and frequency alone, treating every page as equally costly to lose \mbox{\cite{multigenlru}}. On a host with both an SSD and an HDD, re-reading an evicted HDD page takes roughly 50-100 times longer than an SSD page \mbox{\cite{ssdvshdd}}. The kernel thus minimises the number of misses rather than time applications spend waiting on them, and on mixed-device hosts it routinely trades a cheap SSD miss for an expensive HDD one.}
+% \st{Software solutions have largely assumed that all storage behaves alike. The Linux page cache, the main layer that hides storage latency from applications. evicts pages by recency and frequency alone, treating every page as equally costly to lose \mbox{\cite{multigenlru}}. On a host with both an SSD and an HDD, re-reading an evicted HDD page takes roughly 50-100 times longer than an SSD page \mbox{\cite{ssdvshdd}}. The kernel thus minimises the number of misses rather than time applications spend waiting on them, and on mixed-device hosts it routinely trades a cheap SSD miss for an expensive HDD one.}
 
 % One existing software solution is \texttt{cache\_ext}, a patched v6.6.8 Linux kernel that enables page caching customisation via the extended Berkley Packet Filter (eBPF) \cite{cacheext}. Its main benefit is that it enables cache policy customisation without Linux kernel code modification.
 
-\st{An existing customisability solution for the Linux page cache is \texttt{cache\_ext}, a patched v6.6.8 kernel\mbox{~\cite{cache_ext}}. It enables page cache policy customisation without kernel code modification via the extended Berkley Packet Filter (eBPF) interface. We aim to use eBPF to show how a cache policy accommodating heterogeneity might be beneficial for performance.}
+% \st{An existing customisability solution for the Linux page cache is \texttt{cache\_ext}, a patched v6.6.8 kernel\mbox{~\cite{cache_ext}}. It enables page cache policy customisation without kernel code modification via the extended Berkley Packet Filter (eBPF) interface. We aim to use eBPF to show how a cache policy accommodating heterogeneity might be beneficial for performance.}
 
 % This motivates us to merge these two ideas to recreate the performance benefits of existing heterogeneous storage solutions with the flexibility of eBPF.
 
-\subsection{Current Linux Page Eviction Policies}
+\subsection{Existing Page Eviction Policies}
 \label{sec:existing-policies}
 
-Linux v6.6, which \cacheExt{} patches, ships two eviction algorithms: the active/inactive LRU (the default) and MGLRU (optional, not enabled upstream by default)~\cite{linuxv66src, cacheext}. \cacheExt{} reimplements several policies in eBPF~\cite{cacheext}; we describe the four our policies build on, as \cacheExt{} implements them.
+Linux v6.6, which \cacheExt{} patches, ships two eviction algorithms: the active/inactive LRU (the default) and MGLRU (optional, not enabled upstream by default)~\cite{linuxv66src, cache_ext}. \cacheExt reimplements several policies in eBPF~\cite{cache_ext}; we describe the four our policies build on, as \cacheExt{} implements them.
 
 \textbf{Active/inactive LRU and FIFO.} The default policy keeps two CLOCK-like lists~\cite{corbato1969paging}: new folios enter the inactive list and move to the active list on a second access, similar to 2Q~\cite{johnson1994twoq}. Reclaim evicts from the cold end of the inactive list, and recently evicted folios that refault are activated at once~\cite{linuxv66src}. This is also \cacheExt{}'s fallback when a policy frees 80\% or less of a reclaim request. \cacheExt{}'s FIFO example keeps one list in insertion order and evicts clean, up-to-date folios from its head.
 
@@ -307,7 +311,8 @@ Linux v6.6, which \cacheExt{} patches, ships two eviction algorithms: the active
 %     \Description{Four generation lists from oldest to youngest. New folios enter the oldest or second-oldest generation; under MGLRU-dev, HDD folios enter one generation younger. Eviction scans the oldest generation: folios whose tier exceeds the threshold, or that are dirty or locked, move to the next generation, and the rest are evicted, with their tier recorded in a ghost map. Refaults of ghost entries set the threshold, which protects tiers that refault more than twice as often as tier 0. Aging adds a new youngest generation, and the oldest generation is retired once at most four pages remain.}
 % \end{figure}
 
-\textbf{S3-FIFO.} S3-FIFO~\cite{yang2023s3fifo} uses a small probation queue $S$, a main queue $M$ and a ghost queue of recently evicted identities. New objects enter $S$; when $S$ evicts, objects re-accessed while in $S$ move to $M$ and the rest leave quickly (\emph{quick demotion}~\cite{yang2023lpqd}). $M$ evicts CLOCK-style using a 2-bit counter. In the \cacheExt{} port, $S$ is drained when it exceeds $1/15$ of the cache or $|M| \le 2|S|$, and the read that causes a miss counts as an access, so promotion needs a counter above~1.
+% Removing this since this is technically not a part of the linux kernel.
+% \textbf{S3-FIFO.} S3-FIFO~\cite{yang2023s3fifo} uses a small probation queue $S$, a main queue $M$ and a ghost queue of recently evicted identities. New objects enter $S$; when $S$ evicts, objects re-accessed while in $S$ move to $M$ and the rest leave quickly (\emph{quick demotion}~\cite{yang2023lpqd}). $M$ evicts CLOCK-style using a 2-bit counter. In the \cacheExt{} port, $S$ is drained when it exceeds $1/15$ of the cache or $|M| \le 2|S|$, and the read that causes a miss counts as an access, so promotion needs a counter above~1.
 
 % \textbf{Sampled eviction.} \cacheExt{}'s sampling policy keeps one list and a score per folio (its access count, making it a sampled LFU). To evict $r$ folios, it takes $r$ consecutive windows of $n = 20$ folios from the list head, evicts the lowest-scoring folio in each and requeues the rest at the tail. Unlike uniform random sampling~\cite{psounis2002randomized}, windows hold folios of similar age, so the head sweeps the list like a clock hand.
 
@@ -324,12 +329,15 @@ The framework that enables page cache policy changes without modifications to th
 % Intel Optane Memory
 
 \textbf{Non-hierarchical caching.} 
-Storage-aware caching was first proposed by Forney et. al ~\cite{Forney} in 2002, and demonstrated benefits of storage-aware caching by changing cache space sizes dynamically, but evaluated results via simulation. The closest modern work found is Orthus\cite{orthus}, who introduced \textit{non-hierarchical caching} (NHC) for a fast storage device that caches a slower device. A feedback controller tunes two knobs that control hot data read requests between the fast and slow storage devices, and the hit redirection of clean data to the slower capacity device, ensuring that both devices' bandwidth are used. Their research demonstrate performance improvements by up to $2\times$ over classic caching. Meta's TMO~\cite{tmo} also show that reclaim decisions depends on the backing device's performance. The commonality of these design is that they break the assumption that caching layers sit in a strict performance hierarchy. 
+Storage-aware caching was first proposed by Forney et. al ~\cite{forney} in 2002, and demonstrated benefits of storage-aware caching by changing cache space sizes dynamically, but evaluated results via simulation. Kim et al. later proposed ARC-H, which accounts for access recency, per-device I/O costs, and wokload patterns in cache replacement decisions for SSD and HDD storage \cite{arch}. The closest modern work found is Orthus\cite{orthus}, who introduced \textit{non-hierarchical caching} (NHC) for a fast storage device that caches a slower device. A feedback controller tunes knobs that control data admission into the fast device, and the redirection of clean data read hits to the slower capacity device, ensuring that both devices' bandwidth are used. Their research demonstrate performance improvements by up to $2\times$ over classic caching. Meta's TMO~\cite{tmo} also accounts for device performance when determining how much memory to offload. These designs account for device performanc, rather than solely on access locality.
+
+% \tbd{Candidate for cutting}
+% From a page caching perspective however, this heterogeneity means that the cost of both page admission and eviction is dependent on the backing storage device \cite{forney, arch}.
 
 
-\tbd{Candidate for cutting if space is not there}. Our setting differs in three ways. First, the page cache is in DRAM and both the SSD and the HDD are backing stores. Orthus caches between two storage devices. Second, our devices hold disjoint data: there are no redundant copies between the SSD and the HDD, so Orthus' central mechanism of redirecting hits to the other device does not apply. Third, the performance gap between a SATA SSD and an HDD is roughly two orders of magnitude, so the inversion that Orthus exploits, where the faster device becomes the bottle, is unlikely on our hardware setup. We therefore act on a different decision policy i.e \textit{which page to evict}, but share Orthus' principle that the right decision depends on device cost rather than on an assumed ordering of devices.
+% \tbd{Candidate for cutting if space is not there}. Our setting differs in three ways. First, the page cache is in DRAM and both the SSD and the HDD are backing stores. Orthus caches between two storage devices. Second, our devices hold disjoint data: there are no redundant copies between the SSD and the HDD, so Orthus' central mechanism of redirecting hits to the other device does not apply. Third, the performance gap between a SATA SSD and an HDD is roughly two orders of magnitude, so the inversion that Orthus exploits, where the faster device becomes the bottle, is unlikely on our hardware setup. We therefore act on a different decision policy i.e \textit{which page to evict}, but share Orthus' principle that the right decision depends on device cost rather than on an assumed ordering of devices.
 
-\subsection{Hypothesis and Prediction}
+% \subsection{Hypothesis and Prediction}
 
 \section{Design}
 
@@ -352,7 +360,7 @@ Our policies share four objectives.
     This requires both a large latency gap and a slow-device working set that benefits from the extra space. $L_d$ also depends on load, not only on the device type~\cite{orthus}.
     \item \textbf{No kernel or application changes.} Every policy is a \cacheExt{} eBPF program attached to one memory cgroup, and identifies a page's device from kernel data structures alone, so applications need no modification.
     \item \textbf{Device awareness as a small change to a strong baseline.} Three of the four policies extend a policy that \cacheExt{} already provides (MGLRU, S3-FIFO and sampled eviction), so any difference in behaviour comes from the device-aware change rather than from a new implementation.
-    % \item \textbf{One parameter that turns the bias off.} Each policy has a single parameter whose neutral value removes its device bias, so comparing a policy against its own bias-off setting separates the effect of device awareness from the behaviour of the underlying \cacheExt{} port.
+    \item \textbf{One parameter that turns the bias off.} Each policy has a single parameter whose neutral value removes its device bias, so comparing a policy against its own bias-off setting separates the effect of device awareness from the behaviour of the underlying \cacheExt{} port.
     % \item \textbf{Explore where a device bias can act, and how it is set.} The policies apply the bias at different points: eviction, insertion, probation and a per-page score. Two apply a \emph{fixed} bias, which is the same whether the HDD is $1.5\times$ or $50\times$ slower than the SSD; the other two apply a \emph{proportional} bias, whose parameter is derived by profiling the two devices (Section~\ref{sec:dev-tagging}).
 \end{enumerate}
 
@@ -385,7 +393,7 @@ All four policies are \cacheExt{} \texttt{struct\_ops} programs attached to a si
     FMR & sampling port & eviction score & BEI ratio ($1$) \\
     \bottomrule
   \end{tabularx}
-  \caption{The four device-aware policies, the \cacheExt{} policy each is built on, where it applies the device bias, and its bias parameter (with the value that removes the bias in brackets). \tbd{The policies in this are subject to change, including the "knob".}}
+  \caption{The four device-aware policies, the \cacheExt{} policy each is built on, where it applies the device bias, and its bias parameter (with the value that removes the bias in brackets).}
   \label{tab:policies}
 \end{table}
 
@@ -415,7 +423,7 @@ a_\text{slow} > k \cdot a_\text{fast},
 \]
 where $k$ is the measured latency ratio (Section~\ref{sec:dev-tagging}); the other queue supplies any shortfall. In steady state this gives HDD folios about $k$ times longer than SSD folios to earn the one re-access that promotes them to $M$, in the spirit of cost-aware Hyperbolic caching\cite{blankstein2017hyperbolic}. With $k=1$ the two queues behave like the port's single $S$; a special setting $k=0$ always drains the fast queue first.
 
-We expect S4-FIFO to help most when many single-use HDD reads are mixed with HDD pages that are reused once. Its costs are that heavy HDD traffic shrinks the SSD folios' probation time and so their chance of promotion, an effect that is extreme with $k=0$, and that only probation is device-aware: evictions from $M$, which dominate once $S$ is small, ignore the device.
+% We expect S4-FIFO to help most when many single-use HDD reads are mixed with HDD pages that are reused once. Its costs are that heavy HDD traffic shrinks the SSD folios' probation time and so their chance of promotion, an effect that is extreme with $k=0$, and that only probation is device-aware: evictions from $M$, which dominate once $S$ is small, ignore the device.
 
 \subsubsection{Five-Minute Rule (FMR)}
 \label{sec:fmr}
@@ -426,7 +434,7 @@ FMR turns Gray and Putzolu's five-minute rule~\cite{gray1987fiveminute, gray1997
 \]
 and evicts the most overdue folio in each window. Each BEI is set from device profiling (Section~\ref{sec:dev-tagging}), either from the latency ratio or from Gray and Graefe's economic formula; only the ratio $\text{BEI}_\text{slow}/\text{BEI}_\text{fast}$ affects the eviction order. An HDD folio therefore survives until it has been idle about that many times longer than its SSD neighbours. With equal BEIs, FMR evicts the least recently used folio in each window, which is its bias-off baseline.
 
-Devices are compared only within a window of neighbouring folios, so the realised bias is weaker than the BEI ratio when a window holds few folios from the other device. Every window also yields a victim even if all its folios are hot. Idle time is a single-sample estimate of a folio's reuse interval, and, like LRU, FMR has no scan resistance.
+% Devices are compared only within a window of neighbouring folios, so the realised bias is weaker than the BEI ratio when a window holds few folios from the other device. Every window also yields a victim even if all its folios are hot. Idle time is a single-sample estimate of a folio's reuse interval, and, like LRU, FMR has no scan resistance.
 
 \section{Implementation}
 
@@ -463,7 +471,7 @@ Each policy is an eBPF \texttt{struct\_ops} program with a libbpf loader that re
 
 All four policies share one tagging layer (Figure~\ref{fig:dev-tagging}). The loader calls \texttt{stat()} on both mount points, converts each \texttt{st\_dev} to the kernel's \texttt{dev\_t} encoding and stores the pair in a BPF map, \texttt{dev\_idx\_map}, before attaching the policy; it refuses to start if both are on the same device. In \texttt{folio\_added}, the policy follows \texttt{folio->mapping->host->i\_sb->s\_dev} \newline and looks the device up in this map. The result, fast or slow, is stored in the folio's metadata; folios on any other device are not tracked.
 
-\textbf{\cacheExt{} constraints.} The kernel requests at most 32 victims per call, and if a policy reclaims 80\% or less of its target, it falls back to its device-oblivious scan over all of the cgroup's folios \cite{cache_ext}. Hooks run only in cgroups whose names begin with \texttt{cache\_ext}, \texttt{folio\_accessed} does not see \texttt{mmap} accesses, and the read that causes a miss counts as an access.
+% \textbf{\cacheExt{} constraints.} The kernel requests at most 32 victims per call, and if a policy reclaims 80\% or less of its target, it falls back to its device-oblivious scan over all of the cgroup's folios \cite{cache_ext}. Hooks run only in cgroups whose names begin with \texttt{cache\_ext}, \texttt{folio\_accessed} does not see \texttt{mmap} accesses, and the read that causes a miss counts as an access.
 
 \textbf{Profiling.} S4-FIFO's $k$ and FMR's BEI ratio are both set to the ratio of mean read latencies, $L_\text{slow}/L_\text{fast}$, measured by fio~\cite{fio} with 4\,KB direct random reads at queue depth 1 on each mount point. The script can also compute economic BEIs following Gray and Graefe~\cite{gray1997fiveminute}.
 
@@ -634,17 +642,17 @@ FMR is 31--49\% slower than the default on the trace, with or without its bias. 
 
 On a real SSD and HDD, the HDD accounts for 95--99\% of disk read time under the default policy, and a device-aware policy that keeps HDD pages improves throughput: the two-list LRU by 8--11\% on the Baleen trace and by up to 45\% on the synthetic workload, and the device bias alone adds up to 27\%, more with larger caches. These gains depend on the policy actually controlling eviction. On our two-socket node, \cacheExt{} rejected victims from the NUMA node not being reclaimed and fell back to the kernel's device-oblivious scan in most unpinned runs; pinning the workload to one node keeps the policy in control.
 
-\section{Discussion}
+% \section{Discussion}
 
-\subsubsection{Implications}
+% \subsubsection{Implications}
 
-\subsubsection{Limitations}
+% \subsubsection{Limitations}
 
 % \subsubsection{Related Works}
 
-\subsubsection{Future Work}
+% \subsubsection{Future Work}
 
-\textbf{Load-adaptive cost.} Orthus \cite{orthus} uses a feedback driven design to adapt to dynamically changing loads. We can measure per-device miss latency in eBPF from the block-layer tracepoints and use it to update the parameter the policy uses (like the break-even-interval ratio for the five-minute rule policy). 
+% \textbf{Load-adaptive cost.} Orthus \cite{orthus} uses a feedback driven design to adapt to dynamically changing loads. We can measure per-device miss latency in eBPF from the block-layer tracepoints and use it to update the parameter the policy uses (like the break-even-interval ratio for the five-minute rule policy). 
 
 \section{Conclusion}
 
